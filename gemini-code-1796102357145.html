@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>LBS123456 硬件定位控制台</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    :root {
+      --bg: #f5f6f8;
+      --card: #ffffff;
+      --primary: #007aff;
+      --danger: #ff3b30;
+      --success: #34c759;
+      --text: #1c1c1e;
+      --sub: #6e6e73;
+      --border: #e5e5ea;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0; padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+      background: var(--bg); color: var(--text);
+      display: flex; flex-direction: column; height: 100dvh;
+    }
+    .header {
+      background: var(--card); padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between;
+      z-index: 1000;
+    }
+    .status-wrap { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: #ff9500; }
+    .dot.connected { background: var(--success); }
+    button {
+      border: none; border-radius: 8px; padding: 8px 14px;
+      font-size: 13px; font-weight: 600; cursor: pointer;
+      background: var(--primary); color: #fff;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.danger { background: var(--danger); }
+    button.secondary { background: #e5e5ea; color: var(--text); }
+    #map { flex: 1; width: 100%; min-height: 220px; background: #e9ecef; }
+    .panel {
+      background: var(--card); padding: 12px 14px;
+      border-top: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 10px;
+      max-height: 55dvh; overflow-y: auto;
+    }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .coord-input {
+      flex: 1; padding: 7px 10px; border: 1px solid var(--border);
+      border-radius: 8px; font-size: 13px; font-family: monospace;
+      width: 100%;
+    }
+    .toggles {
+      display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--sub);
+    }
+    .toggles label { display: flex; align-items: center; gap: 4px; }
+    .log-box {
+      background: #1c1c1e; color: #d1d1d6;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px; line-height: 1.45;
+      padding: 8px; border-radius: 8px;
+      height: 92px; overflow-y: auto; word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="header">
+    <div class="status-wrap">
+      <span id="statusDot" class="dot"></span>
+      <span id="statusText">未连接硬件</span>
+    </div>
+    <button id="connectBtn" onclick="toggleConnect()">连接 LBS123456</button>
+  </div>
+
+  <div id="map"></div>
+
+  <div class="panel">
+    <div class="row">
+      <input id="latInput" class="coord-input" type="number" step="0.000001" value="31.239700" placeholder="纬度 Lat" onchange="syncFromInputs()" />
+      <input id="lonInput" class="coord-input" type="number" step="0.000001" value="121.499800" placeholder="经度 Lon" onchange="syncFromInputs()" />
+      <button class="secondary" onclick="syncFromInputs()">定位到坐标</button>
+    </div>
+
+    <div class="toggles">
+      <label><input type="checkbox" id="chkOffset" checked /> 国内防偏移 (GCJ02→WGS84)</label>
+      <label><input type="checkbox" id="chkChunk" /> 20字节分包发送</label>
+      <label><input type="checkbox" id="chkResp" /> 带应答写入</label>
+    </div>
+
+    <div class="row">
+      <button id="mockBtn" style="flex: 1; padding: 11px;" disabled onclick="toggleMocking()">开始持续修改定位 (1Hz)</button>
+      <button id="sendOnceBtn" class="secondary" disabled onclick="sendLocationOnce()">单次发送</button>
+    </div>
+
+    <div class="row">
+      <input id="cmdInput" class="coord-input" type="text" placeholder="手动测试指令 (支持文本或 HEX 如 AA 55 01)" />
+      <label style="font-size:12px; white-space:nowrap;"><input type="checkbox" id="chkHex" /> HEX</label>
+      <button id="cmdBtn" class="secondary" disabled onclick="sendCustomCmd()">发送</button>
+    </div>
+
+    <div id="logBox" class="log-box">[系统] 就绪。请确保已在 Bluefy 浏览器中打开本页面。</div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    // 硬件特征参数 (来自 LightBlue 实测)
+    const SERVICE_UUID = 0xff00;
+    const WRITE_UUID   = 0xff02;
+    const NOTIFY_UUID  = 0xff01;
+
+    let bleDevice = null;
+    let writeChar = null;
+    let notifyChar = null;
+    let mockTimer = null;
+    let isWriting = false;
+
+    let currentLat = 31.239700;
+    let currentLon = 121.499800;
+    let map = null;
+    let marker = null;
+
+    function log(msg) {
+      const box = document.getElementById('logBox');
+      const time = new Date().toTimeString().split(' ')[0];
+      box.innerHTML = `[${time}] ${msg}<br>` + box.innerHTML;
+    }
+
+    // 初始化地图 (使用高德底图，点击任意处选点)
+    function initMap() {
+      if (typeof L === 'undefined') {
+        log('地图脚本加载失败，可直接使用上方经纬度输入框控制');
+        return;
+      }
+      map = L.map('map').setView([currentLat, currentLon], 14);
+      L.tileLayer('https://webrd02.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', {
+        maxZoom: 18,
+        attribution: '地图选点'
+      }).addTo(map);
+
+      marker = L.marker([currentLat, currentLon], { draggable: true }).addTo(map);
+      marker.on('dragend', () => {
+        const pos = marker.getLatLng();
+        updateCoords(pos.lat, pos.lng, false);
+      });
+      map.on('click', (e) => {
+        updateCoords(e.latlng.lat, e.latlng.lng, false);
+      });
+    }
+
+    function updateCoords(lat, lon, moveMap = true) {
+      currentLat = parseFloat(lat);
+      currentLon = parseFloat(lon);
+      document.getElementById('latInput').value = currentLat.toFixed(6);
+      document.getElementById('lonInput').value = currentLon.toFixed(6);
+      if (marker) marker.setLatLng([currentLat, currentLon]);
+      if (map && moveMap) map.setView([currentLat, currentLon], map.getZoom());
+      if (mockTimer) sendLocationOnce();
+    }
+
+    function syncFromInputs() {
+      const lat = parseFloat(document.getElementById('latInput').value);
+      const lon = parseFloat(document.getElementById('lonInput').value);
+      if (!isNaN(lat) && !isNaN(lon)) {
+        updateCoords(lat, lon, true);
+        log(`已更新目标坐标: ${lat.toFixed(6)}, ${lon.toFixed(6)}`);
+      }
+    }
+
+    // 蓝牙连接与断开
+    async function toggleConnect() {
+      if (bleDevice && bleDevice.gatt.connected) {
+        bleDevice.gatt.disconnect();
+        return;
+      }
+      if (!navigator.bluetooth) {
+        log('错误: 当前浏览器不支持 Web Bluetooth，请使用 Bluefy 浏览器通过 HTTPS 访问');
+        return;
+      }
+      try {
+        log('正在扫描 LBS123456...');
+        bleDevice = await navigator.bluetooth.requestDevice({
+          filters: [{ namePrefix: 'LBS' }, { services: [SERVICE_UUID] }],
+          optionalServices: [SERVICE_UUID]
+        });
+
+        bleDevice.addEventListener('gattserverdisconnected', onDisconnected);
+        log(`正在连接 ${bleDevice.name || 'LBS设备'}...`);
+
+        const server = await bleDevice.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        writeChar = await service.getCharacteristic(WRITE_UUID);
+
+        try {
+          notifyChar = await service.getCharacteristic(NOTIFY_UUID);
+          await notifyChar.startNotifications();
+          notifyChar.addEventListener('characteristicvaluechanged', onNotify);
+          log('已开启 FF01 硬件回传监听');
+        } catch (e) {
+          log('FF01 监听跳过: ' + e.message);
+        }
+
+        setConnectedUI(true);
+        log('硬件连接成功，FF02 通道已就绪');
+      } catch (err) {
+        log('连接失败: ' + err.message);
+      }
+    }
+
+    function onDisconnected() {
+      stopMocking();
+      writeChar = null;
+      setConnectedUI(false);
+      log('硬件已断开连接');
+    }
+
+    function setConnectedUI(connected) {
+      document.getElementById('statusDot').className = connected ? 'dot connected' : 'dot';
+      document.getElementById('statusText').innerText = connected ? `已连接: ${bleDevice.name || 'LBS123456'}` : '未连接硬件';
+      document.getElementById('connectBtn').innerText = connected ? '断开连接' : '连接 LBS123456';
+      document.getElementById('connectBtn').className = connected ? 'secondary' : '';
+      document.getElementById('mockBtn').disabled = !connected;
+      document.getElementById('sendOnceBtn').disabled = !connected;
+      document.getElementById('cmdBtn').disabled = !connected;
+    }
+
+    // 接收硬件 FF01 回传数据
+    function onNotify(event) {
+      const value = event.target.value;
+      const bytes = new Uint8Array(value.buffer);
+      const hex = Array.from(bytes).map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
+      const text = new TextDecoder().decode(bytes).replace(/[\r\n]/g, '');
+      log(`FF01回传: ${text} [HEX: ${hex}]`);
+    }
+
+    // 写入字节流到 FF02 (含队列防冲突与 20 字节分包兼容)
+    async function writeBytes(uint8Array) {
+      if (!writeChar || isWriting) return;
+      isWriting = true;
+      const useChunk = document.getElementById('chkChunk').checked;
+      const useResp  = document.getElementById('chkResp').checked;
+      const chunkSize = useChunk ? 20 : uint8Array.length;
+
+      try {
+        for (let i = 0; i < uint8Array.length; i += chunkSize) {
+          const slice = uint8Array.slice(i, i + chunkSize);
+          if (useResp && writeChar.writeValueWithResponse) {
+            await writeChar.writeValueWithResponse(slice);
+          } else if (!useResp && writeChar.writeValueWithoutResponse) {
+            await writeChar.writeValueWithoutResponse(slice);
+          } else {
+            await writeChar.writeValue(slice);
+          }
+        }
+      } catch (err) {
+        log('写入异常: ' + err.message);
+      } finally {
+        isWriting = false;
+      }
+    }
+
+    // 开始 / 停止 1Hz 持续定位注入
+    function toggleMocking() {
+      if (mockTimer) {
+        stopMocking();
+      } else {
+        sendLocationOnce();
+        mockTimer = setInterval(sendLocationOnce, 1000);
+        const btn = document.getElementById('mockBtn');
+        btn.innerText = '停止修改定位';
+        btn.className = 'danger';
+        log('已开启 1Hz 持续位置注入');
+      }
+    }
+
+    function stopMocking() {
+      if (mockTimer) {
+        clearInterval(mockTimer);
+        mockTimer = null;
+      }
+      const btn = document.getElementById('mockBtn');
+      btn.innerText = '开始持续修改定位 (1Hz)';
+      btn.className = '';
+    }
+
+    // 发送当前坐标的 NMEA 报文
+    async function sendLocationOnce() {
+      let lat = currentLat;
+      let lon = currentLon;
+      if (document.getElementById('chkOffset').checked) {
+        const wgs = gcj02ToWgs84(lat, lon);
+        lat = wgs.lat;
+        lon = wgs.lon;
+      }
+      const nmea = buildNMEA(lat, lon);
+      const encoder = new TextEncoder();
+      await writeBytes(encoder.encode(nmea));
+    }
+
+    // 发送手动测试指令
+    async function sendCustomCmd() {
+      const raw = document.getElementById('cmdInput').value.trim();
+      if (!raw) return;
+      const isHex = document.getElementById('chkHex').checked;
+      let bytes;
+      if (isHex) {
+        const clean = raw.replace(/[^0-9a-fA-F]/g, '');
+        if (clean.length % 2 !== 0) {
+          log('HEX 长度必须为偶数');
+          return;
+        }
+        bytes = new Uint8Array(clean.match(/.{1,2}/g).map(h => parseInt(h, 16)));
+        log(`发送 HEX: ${raw}`);
+      } else {
+        bytes = new TextEncoder().encode(raw + '\r\n');
+        log(`发送文本: ${raw}`);
+      }
+      await writeBytes(bytes);
+    }
+
+    // 生成标准 $GPGGA + $GPRMC
+    function buildNMEA(lat, lon) {
+      const now = new Date();
+      const pad = (n, w = 2) => String(n).padStart(w, '0');
+      const timeStr = `${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}.00`;
+      const dateStr = `${pad(now.getUTCDate())}${pad(now.getUTCMonth() + 1)}${String(now.getUTCFullYear()).slice(-2)}`;
+
+      const latDir = lat >= 0 ? 'N' : 'S';
+      const lonDir = lon >= 0 ? 'E' : 'W';
+      const absLat = Math.abs(lat);
+      const absLon = Math.abs(lon);
+      const latDeg = Math.floor(absLat);
+      const lonDeg = Math.floor(absLon);
+      const latMin = ((absLat - latDeg) * 60).toFixed(4).padStart(7, '0');
+      const lonMin = ((absLon - lonDeg) * 60).toFixed(4).padStart(7, '0');
+
+      const latStr = `${pad(latDeg, 2)}${latMin}`;
+      const lonStr = `${pad(lonDeg, 3)}${lonMin}`;
+
+      const gga = `GPGGA,${timeStr},${latStr},${latDir},${lonStr},${lonDir},1,08,0.9,15.0,M,0.0,M,,`;
+      const rmc = `GPRMC,${timeStr},A,${latStr},${latDir},${lonStr},${lonDir},0.0,0.0,${dateStr},,,A`;
+
+      return `$${gga}*${xorChecksum(gga)}\r\n$${rmc}*${xorChecksum(rmc)}\r\n`;
+    }
+
+    function xorChecksum(str) {
+      let xor = 0;
+      for (let i = 0; i < str.length; i++) xor ^= str.charCodeAt(i);
+      return xor.toString(16).toUpperCase().padStart(2, '0');
+    }
+
+    // GCJ-02 (火星坐标) -> WGS-84 (GPS 原始坐标)
+    function gcj02ToWgs84(lat, lon) {
+      if (lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271) return { lat, lon };
+      const a = 6378245.0, ee = 0.00669342162296594323;
+      let dLat = transformLat(lon - 105.0, lat - 35.0);
+      let dLon = transformLon(lon - 105.0, lat - 35.0);
+      const radLat = lat / 180.0 * Math.PI;
+      let magic = Math.sin(radLat);
+      magic = 1 - ee * magic * magic;
+      const sqrtMagic = Math.sqrt(magic);
+      dLat = (dLat * 180.0) / ((a * (1 - ee)) / (magic * sqrtMagic) * Math.PI);
+      dLon = (dLon * 180.0) / (a / sqrtMagic * Math.cos(radLat) * Math.PI);
+      return { lat: lat - dLat, lon: lon - dLon };
+    }
+
+    function transformLat(x, y) {
+      let ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x));
+      ret += (20.0 * Math.sin(6.0 * x * Math.PI) + 20.0 * Math.sin(2.0 * x * Math.PI)) * 2.0 / 3.0;
+      ret += (20.0 * Math.sin(y * Math.PI) + 40.0 * Math.sin(y / 3.0 * Math.PI)) * 2.0 / 3.0;
+      ret += (160.0 * Math.sin(y / 12.0 * Math.PI) + 320 * Math.sin(y * Math.PI / 30.0)) * 2.0 / 3.0;
+      return ret;
+    }
+
+    function transformLon(x, y) {
+      let ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x));
+      ret += (20.0 * Math.sin(6.0 * x * Math.PI) + 20.0 * Math.sin(2.0 * x * Math.PI)) * 2.0 / 3.0;
+      ret += (20.0 * Math.sin(x * Math.PI) + 40.0 * Math.sin(x / 3.0 * Math.PI)) * 2.0 / 3.0;
+      ret += (150.0 * Math.sin(x / 12.0 * Math.PI) + 300.0 * Math.sin(x / 30.0 * Math.PI)) * 2.0 / 3.0;
+      return ret;
+    }
+
+    window.onload = initMap;
+  </script>
+</body>
+</html>
